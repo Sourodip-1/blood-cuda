@@ -1,0 +1,8 @@
+Package {
+    name: "examples"
+    version: "0.1.0"
+    entry: "examples.main"
+    deps: [
+        Dep { name: "cuda", allow_ffi: true }
+    ]
+}

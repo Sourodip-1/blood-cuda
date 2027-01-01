@@ -1,0 +1,624 @@
+namespace examples
+
+const DEFAULT_V: u64 = 4096u64
+const DEFAULT_T: u64 = 64u64
+const DEFAULT_D: u64 = 128u64
+const DEFAULT_H: u64 = 4u64
+const DEFAULT_L: u64 = 4u64
+const DEFAULT_F: u64 = 512u64
+const LN_EPS: f32 = 1e-5f32
+
+priv fn gen_f32(idx: u64, salt: u64, scale: f32) -> f32 {
+    (((idx * 7u64 + salt) % 101u64).to_f32() - 50.0f32) * scale
+}
+
+priv fn ms_since(t0: u64, t1: u64) -> f64 {
+    (t1 - t0).to_f64() / 1_000_000.0f64
+}
+
+priv fn checksum_f32(xs: [f32]) -> f64 {
+    let acc: f64 = 0.0f64
+    let n = xs.len()
+    for i in 0u64..n {
+        acc = acc + xs[i].to_f64()
+    }
+    acc
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn param_count(v: u64, t: u64, d: u64, l: u64, f: u64) -> u64 {
+    let per_layer = d + d + d * 3u64 * d + d * d + d + d + d * f + f * d
+    v * d + t * d + l * per_layer + d + d
+}
+
+@derive(Copy)
+priv struct LayerOff {
+    ln1_g: u64,
+    ln1_b: u64,
+    w_qkv: u64,
+    w_o: u64,
+    ln2_g: u64,
+    ln2_b: u64,
+    w_up: u64,
+    w_dn: u64,
+}
+
+priv fn layer_offsets(v: u64, t: u64, d: u64, f: u64, l: u64) -> LayerOff {
+    let stride = d + d + d * 3u64 * d + d * d + d + d + d * f + f * d
+    let base = v * d + t * d + l * stride
+    let ln1_g = base
+    let ln1_b = ln1_g + d
+    let w_qkv = ln1_b + d
+    let w_o = w_qkv + d * 3u64 * d
+    let ln2_g = w_o + d * d
+    let ln2_b = ln2_g + d
+    let w_up = ln2_b + d
+    let w_dn = w_up + d * f
+    LayerOff { ln1_g, ln1_b, w_qkv, w_o, ln2_g, ln2_b, w_up, w_dn }
+}
+
+priv fn make_init_params(v: u64, t: u64, d: u64, l_cnt: u64, f: u64) -> Vec<f32> {
+    let total = param_count(v, t, d, l_cnt, f)
+    let p: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+    let wte_len = v * d
+    for i in 0u64..wte_len {
+        p[i] = gen_f32(i, 1u64, 0.02f32)
+    }
+    let wpe_len = t * d
+    for i in 0u64..wpe_len {
+        p[wte_len + i] = gen_f32(i, 2u64, 0.02f32)
+    }
+    for l in 0u64..l_cnt {
+        let s = (l + 1u64) * 10u64
+        let lo = layer_offsets(v, t, d, f, l)
+        for i in 0u64..d {
+            p[lo.ln1_g + i] = 1.0f32
+            p[lo.ln2_g + i] = 1.0f32
+        }
+        for i in 0u64..(d * 3u64 * d) {
+            p[lo.w_qkv + i] = gen_f32(i, s + 3u64, 0.02f32)
+        }
+        for i in 0u64..(d * d) {
+            p[lo.w_o + i] = gen_f32(i, s + 4u64, 0.02f32)
+        }
+        for i in 0u64..(d * f) {
+            p[lo.w_up + i] = gen_f32(i, s + 5u64, 0.02f32)
+            p[lo.w_dn + i] = gen_f32(i, s + 6u64, 0.02f32)
+        }
+    }
+    let lnf = total - 2u64 * d
+    for i in 0u64..d {
+        p[lnf + i] = 1.0f32
+    }
+    p
+}
+
+priv fn launch_add(ml: cuda.MlKernels, dst_ptr: u64, src_ptr: u64, n: u64) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(dst_ptr)
+    args.push_ptr(src_ptr)
+    args.push_i32(n.to_i32())
+    cuda.launch_1d(ml.add_inplace, n, 256u32, args)?
+}
+
+priv fn launch_gelu_fwd(ml: cuda.MlKernels, x_ptr: u64, y_ptr: u64, n: u64) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(x_ptr)
+    args.push_ptr(y_ptr)
+    args.push_i32(n.to_i32())
+    cuda.launch_1d(ml.gelu_fwd, n, 256u32, args)?
+}
+
+priv fn launch_gelu_bwd(ml: cuda.MlKernels, x_ptr: u64, dy_ptr: u64, dx_ptr: u64, n: u64) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(x_ptr)
+    args.push_ptr(dy_ptr)
+    args.push_ptr(dx_ptr)
+    args.push_i32(n.to_i32())
+    cuda.launch_1d(ml.gelu_bwd, n, 256u32, args)?
+}
+
+priv fn launch_ln_fwd(
+    ml: cuda.MlKernels,
+    x_ptr: u64, g_ptr: u64, b_ptr: u64,
+    y_ptr: u64, xh_ptr: u64, rs_ptr: u64,
+    rows: u64, cols: u64,
+) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(x_ptr)
+    args.push_ptr(g_ptr)
+    args.push_ptr(b_ptr)
+    args.push_ptr(y_ptr)
+    args.push_ptr(xh_ptr)
+    args.push_ptr(rs_ptr)
+    args.push_i32(cols.to_i32())
+    args.push_f32(LN_EPS)
+    cuda.launch(ml.layernorm_fwd, rows.to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, 0u32, args)?
+}
+
+priv fn launch_ln_bwd(
+    ml: cuda.MlKernels,
+    dy_ptr: u64, xh_ptr: u64, rs_ptr: u64, g_ptr: u64,
+    dx_ptr: u64, dg_ptr: u64, db_ptr: u64,
+    rows: u64, cols: u64,
+) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(dy_ptr)
+    args.push_ptr(xh_ptr)
+    args.push_ptr(rs_ptr)
+    args.push_ptr(g_ptr)
+    args.push_ptr(dx_ptr)
+    args.push_ptr(dg_ptr)
+    args.push_ptr(db_ptr)
+    args.push_i32(cols.to_i32())
+    cuda.launch(ml.layernorm_bwd, rows.to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, 0u32, args)?
+}
+
+priv fn launch_embed_fwd(
+    ml: cuda.MlKernels,
+    idx_ptr: u64, wte_ptr: u64, wpe_ptr: u64, out_ptr: u64,
+    b: u64, t: u64, d: u64,
+) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(idx_ptr)
+    args.push_ptr(wte_ptr)
+    args.push_ptr(wpe_ptr)
+    args.push_ptr(out_ptr)
+    args.push_i32(b.to_i32())
+    args.push_i32(t.to_i32())
+    args.push_i32(d.to_i32())
+    cuda.launch_1d(ml.embed_fwd, b * t * d, 256u32, args)?
+}
+
+priv fn launch_embed_bwd(
+    ml: cuda.MlKernels,
+    idx_ptr: u64, dx_ptr: u64, dwte_ptr: u64, dwpe_ptr: u64,
+    b: u64, t: u64, d: u64,
+) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(idx_ptr)
+    args.push_ptr(dx_ptr)
+    args.push_ptr(dwte_ptr)
+    args.push_ptr(dwpe_ptr)
+    args.push_i32(b.to_i32())
+    args.push_i32(t.to_i32())
+    args.push_i32(d.to_i32())
+    cuda.launch_1d(ml.embed_bwd, b * t * d, 256u32, args)?
+}
+
+priv fn launch_attn_fwd(
+    ml: cuda.MlKernels,
+    qkv_ptr: u64, probs_ptr: u64, out_ptr: u64,
+    b: u64, t: u64, d: u64, h: u64,
+) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(qkv_ptr)
+    args.push_ptr(probs_ptr)
+    args.push_ptr(out_ptr)
+    args.push_i32(b.to_i32())
+    args.push_i32(t.to_i32())
+    args.push_i32(d.to_i32())
+    args.push_i32(h.to_i32())
+    cuda.launch(ml.causal_attn_fwd, (b * h * t).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, 0u32, args)?
+}
+
+priv fn launch_attn_bwd(
+    ml: cuda.MlKernels,
+    qkv_ptr: u64, probs_ptr: u64, dout_ptr: u64, dqkv_ptr: u64,
+    b: u64, t: u64, d: u64, h: u64,
+) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(qkv_ptr)
+    args.push_ptr(probs_ptr)
+    args.push_ptr(dout_ptr)
+    args.push_ptr(dqkv_ptr)
+    args.push_i32(b.to_i32())
+    args.push_i32(t.to_i32())
+    args.push_i32(d.to_i32())
+    args.push_i32(h.to_i32())
+    cuda.launch(ml.causal_attn_bwd, (b * h * t).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, 0u32, args)?
+}
+
+priv fn launch_ce(
+    ml: cuda.MlKernels,
+    logits_ptr: u64, tgt_ptr: u64, dlogits_ptr: u64, losses_ptr: u64,
+    rows: u64, v: u64,
+) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(logits_ptr)
+    args.push_ptr(tgt_ptr)
+    args.push_ptr(dlogits_ptr)
+    args.push_ptr(losses_ptr)
+    args.push_i32(rows.to_i32())
+    args.push_i32(v.to_i32())
+    cuda.launch(ml.cross_entropy_fwd_bwd, rows.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, 0u32, args)?
+}
+
+priv fn launch_adamw(
+    ml: cuda.MlKernels,
+    p_ptr: u64, g_ptr: u64, m_ptr: u64, v_ptr: u64,
+    n: u64, lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32,
+) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+    let args = cuda.KernelArgs.new()
+    args.push_ptr(p_ptr)
+    args.push_ptr(g_ptr)
+    args.push_ptr(m_ptr)
+    args.push_ptr(v_ptr)
+    args.push_i32(n.to_i32())
+    args.push_f32(lr)
+    args.push_f32(b1)
+    args.push_f32(b2)
+    args.push_f32(eps)
+    args.push_f32(wd)
+    args.push_f32(bc1)
+    args.push_f32(bc2)
+    cuda.launch_1d(ml.adamw_step, n, 256u32, args)?
+}
+
+priv fn test_ptx_saxpy(ctx: cuda.GpuContext) needs { cuda.CudaFfi, std.sys.Stdio } fails { cuda.CudaError, std.sys.IoError } {
+    let n: u64 = 1_000_000u64
+    let hx: Vec<f32> = Vec.with_capacity<f32>(n)
+    let hy: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        hx.push(gen_f32(i, 3u64, 0.1f32))
+        hy.push(gen_f32(i, 9u64, 0.1f32))
+    }
+    let dx = cuda.GpuBuf.from_slice(ctx, hx.view_of())?
+    defer dx.free()
+    let dy = cuda.GpuBuf.from_slice(ctx, hy.view_of())?
+    defer dy.free()
+    let mod = cuda.GpuModule.load_ptx(ctx, cuda.ptx_saxpy())?
+    defer mod.unload()
+    let k = mod.get_fn("saxpy")?
+
+    let args = cuda.KernelArgs.new()
+    args.push_buf(dx)
+    args.push_buf(dy)
+    args.push_f32(2.5f32)
+    args.push_u32(n.to_u32())
+
+    let t0 = std.perf.now_ns()
+    cuda.launch_1d(k, n, 256u32, args)?
+    ctx.sync()?
+    let t1 = std.perf.now_ns()
+
+    let out = dy.to_vec()?
+    let max_err: f32 = 0.0f32
+    for i in 0u64..n {
+        let want = 2.5f32 * hx[i] + hy[i]
+        let diff = out[i] - want
+        let ad = if diff < 0.0f32 { 0.0f32 - diff } else { diff }
+        if ad > max_err {
+            max_err = ad
+        }
+    }
+    std.sys.Stdio.write_out("ptx_saxpy n=$n ms=${ms_since(t0, t1)} max_err=$max_err\n")?
+}
+
+priv fn bench_matmul(
+    ctx: cuda.GpuContext,
+    ml: cuda.MlKernels,
+    blas: cuda.BlasHandle,
+    n: u64,
+    reps: u64,
+) needs { cuda.CudaFfi, std.sys.Stdio } fails { cuda.CudaError, std.sys.IoError } {
+    let n2 = n * n
+    let ha: Vec<f32> = Vec.with_capacity<f32>(n2)
+    let hb: Vec<f32> = Vec.with_capacity<f32>(n2)
+    for i in 0u64..n2 {
+        ha.push(gen_f32(i, 11u64, 0.01f32))
+        hb.push(gen_f32(i, 29u64, 0.01f32))
+    }
+    let da = cuda.GpuBuf.from_slice(ctx, ha.view_of())?
+    defer da.free()
+    let db = cuda.GpuBuf.from_slice(ctx, hb.view_of())?
+    defer db.free()
+    let dc = cuda.GpuBuf.zeros(ctx, n2)?
+    defer dc.free()
+    let flops = 2.0f64 * n.to_f64() * n.to_f64() * n.to_f64()
+
+    // 1. Custom NVRTC tiled CUDA kernel (no cuBLAS!)
+    cuda.launch_matmul_tiled(ml, da, db, mut dc, n.to_i32(), n.to_i32(), n.to_i32())?
+    ctx.sync()?
+    let t0 = std.perf.now_ns()
+    for _ in 0u64..reps {
+        cuda.launch_matmul_tiled(ml, da, db, mut dc, n.to_i32(), n.to_i32(), n.to_i32())?
+    }
+    ctx.sync()?
+    let t1 = std.perf.now_ns()
+    let ms_t = ms_since(t0, t1) / reps.to_f64()
+    let chk_t = checksum_f32(dc.to_vec()?.view_of())
+    std.sys.Stdio.write_out("gpu_tiled  n=$n ms=$ms_t gflops=${flops / (ms_t * 1_000_000.0f64)} chk=$chk_t\n")?
+
+    // 2. cuBLAS SGEMM via blood_cuda
+    cuda.sgemm_nn(blas, da, db, mut dc, n.to_i32(), n.to_i32(), n.to_i32())?
+    ctx.sync()?
+    let t2 = std.perf.now_ns()
+    for _ in 0u64..reps {
+        cuda.sgemm_nn(blas, da, db, mut dc, n.to_i32(), n.to_i32(), n.to_i32())?
+    }
+    ctx.sync()?
+    let t3 = std.perf.now_ns()
+    let ms_c = ms_since(t2, t3) / reps.to_f64()
+    let chk_c = checksum_f32(dc.to_vec()?.view_of())
+    std.sys.Stdio.write_out("gpu_cublas n=$n ms=$ms_c gflops=${flops / (ms_c * 1_000_000.0f64)} chk=$chk_c\n")?
+}
+
+priv fn bench_gpu_gpt(
+    ctx: cuda.GpuContext,
+    ml: cuda.MlKernels,
+    blas: cuda.BlasHandle,
+) needs { cuda.CudaFfi, std.sys.Stdio, std.sys.Fs } fails { cuda.CudaError, std.sys.IoError } {
+    let raw = std.sys.Fs.read("../gpt_stage2/data/train.bin")?
+    let bv = raw.view_of()
+    let batch: u64 = 16u64
+    let seq = DEFAULT_T
+    let bt = batch * seq
+    let v = DEFAULT_V
+    let d = DEFAULT_D
+    let h = DEFAULT_H
+    let l_cnt = DEFAULT_L
+    let f = DEFAULT_F
+    let steps: u64 = 20u64
+
+    let hx: Vec<u32> = Vec.with_capacity<u32>(bt)
+    let hy: Vec<u32> = Vec.with_capacity<u32>(bt)
+    for b in 0u64..batch {
+        for t in 0u64..seq {
+            hx.push(read_u32_le(bv, (b * seq + t) * 4u64))
+            hy.push(read_u32_le(bv, (b * seq + t + 1u64) * 4u64))
+        }
+    }
+
+    let total_p = param_count(v, seq, d, l_cnt, f)
+    let hp = make_init_params(v, seq, d, l_cnt, f)
+    let dp = cuda.GpuBuf.from_slice(ctx, hp.view_of())?
+    defer dp.free()
+    let dg = cuda.GpuBuf.zeros(ctx, total_p)?
+    defer dg.free()
+    let dm = cuda.GpuBuf.zeros(ctx, total_p)?
+    defer dm.free()
+    let dv = cuda.GpuBuf.zeros(ctx, total_p)?
+    defer dv.free()
+    let d_idx = cuda.GpuU32Buf.from_slice(ctx, hx.view_of())?
+    defer d_idx.free()
+    let d_tgt = cuda.GpuU32Buf.from_slice(ctx, hy.view_of())?
+    defer d_tgt.free()
+
+    let btd = bt * d
+    let btf = bt * f
+    let b3d = bt * 3u64 * d
+    let btv = bt * v
+    let att_p = batch * h * seq * seq
+    let wpe_off = v * d
+
+    // Pre-allocated GPU activation & gradient buffers (zero VRAM allocs per step!).
+    let x_in = cuda.GpuBuf.zeros(ctx, (l_cnt + 1u64) * btd)?
+    defer x_in.free()
+    let ln1_y = cuda.GpuBuf.zeros(ctx, l_cnt * btd)?
+    defer ln1_y.free()
+    let ln1_xh = cuda.GpuBuf.zeros(ctx, l_cnt * btd)?
+    defer ln1_xh.free()
+    let ln1_rs = cuda.GpuBuf.zeros(ctx, l_cnt * bt)?
+    defer ln1_rs.free()
+    let qkv = cuda.GpuBuf.zeros(ctx, l_cnt * b3d)?
+    defer qkv.free()
+    let probs = cuda.GpuBuf.zeros(ctx, l_cnt * att_p)?
+    defer probs.free()
+    let att_out = cuda.GpuBuf.zeros(ctx, l_cnt * btd)?
+    defer att_out.free()
+    let x_mid = cuda.GpuBuf.zeros(ctx, l_cnt * btd)?
+    defer x_mid.free()
+    let ln2_y = cuda.GpuBuf.zeros(ctx, l_cnt * btd)?
+    defer ln2_y.free()
+    let ln2_xh = cuda.GpuBuf.zeros(ctx, l_cnt * btd)?
+    defer ln2_xh.free()
+    let ln2_rs = cuda.GpuBuf.zeros(ctx, l_cnt * bt)?
+    defer ln2_rs.free()
+    let ff_pre = cuda.GpuBuf.zeros(ctx, l_cnt * btf)?
+    defer ff_pre.free()
+    let ff_act = cuda.GpuBuf.zeros(ctx, l_cnt * btf)?
+    defer ff_act.free()
+    let lnf_y = cuda.GpuBuf.zeros(ctx, btd)?
+    defer lnf_y.free()
+    let lnf_xh = cuda.GpuBuf.zeros(ctx, btd)?
+    defer lnf_xh.free()
+    let lnf_rs = cuda.GpuBuf.zeros(ctx, bt)?
+    defer lnf_rs.free()
+    let logits = cuda.GpuBuf.zeros(ctx, btv)?
+    defer logits.free()
+    let dlogits = cuda.GpuBuf.zeros(ctx, btv)?
+    defer dlogits.free()
+    let losses = cuda.GpuBuf.zeros(ctx, bt)?
+    defer losses.free()
+    let dx = cuda.GpuBuf.zeros(ctx, btd)?
+    defer dx.free()
+    let dx2 = cuda.GpuBuf.zeros(ctx, btd)?
+    defer dx2.free()
+    let dtmp = cuda.GpuBuf.zeros(ctx, btd)?
+    defer dtmp.free()
+    let dff = cuda.GpuBuf.zeros(ctx, btf)?
+    defer dff.free()
+    let dff_pre = cuda.GpuBuf.zeros(ctx, btf)?
+    defer dff_pre.free()
+    let dqkv = cuda.GpuBuf.zeros(ctx, b3d)?
+    defer dqkv.free()
+
+    let p0 = dp.ptr()
+    let g0 = dg.ptr()
+    let m0 = dm.ptr()
+    let v0 = dv.ptr()
+    let lnf_off = total_p - 2u64 * d
+    let h_losses: Vec<f32> = Vec.filled<f32>(bt, 0.0f32)
+
+    let mem_before = ctx.mem_info()?
+    ctx.sync()?
+    let t0 = std.perf.now_ns()
+
+    for step in 1u64..(steps + 1u64) {
+        dg.zero()?
+        launch_embed_fwd(ml, d_idx.ptr(), p0, p0 + wpe_off * 4u64, x_in.ptr(), batch, seq, d)?
+
+        for l in 0u64..l_cnt {
+            let lo = layer_offsets(v, seq, d, f, l)
+            let x_off = l * btd * 4u64
+            let xn_off = (l + 1u64) * btd * 4u64
+            let q_off = l * b3d * 4u64
+            let pr_off = l * att_p * 4u64
+            let ff_off = l * btf * 4u64
+            let rs_off = l * bt * 4u64
+
+            launch_ln_fwd(ml, x_in.ptr() + x_off, p0 + lo.ln1_g * 4u64, p0 + lo.ln1_b * 4u64, ln1_y.ptr() + x_off, ln1_xh.ptr() + x_off, ln1_rs.ptr() + rs_off, bt, d)?
+            cuda.sgemm(blas, false, false, bt.to_i32(), (3u64 * d).to_i32(), d.to_i32(), 1.0f32, ln1_y.ptr() + x_off, d.to_i32(), p0 + lo.w_qkv * 4u64, (3u64 * d).to_i32(), 0.0f32, qkv.ptr() + q_off, (3u64 * d).to_i32())?
+            launch_attn_fwd(ml, qkv.ptr() + q_off, probs.ptr() + pr_off, att_out.ptr() + x_off, batch, seq, d, h)?
+            cuda.sgemm(blas, false, false, bt.to_i32(), d.to_i32(), d.to_i32(), 1.0f32, att_out.ptr() + x_off, d.to_i32(), p0 + lo.w_o * 4u64, d.to_i32(), 0.0f32, x_mid.ptr() + x_off, d.to_i32())?
+            launch_add(ml, x_mid.ptr() + x_off, x_in.ptr() + x_off, btd)?
+
+            launch_ln_fwd(ml, x_mid.ptr() + x_off, p0 + lo.ln2_g * 4u64, p0 + lo.ln2_b * 4u64, ln2_y.ptr() + x_off, ln2_xh.ptr() + x_off, ln2_rs.ptr() + rs_off, bt, d)?
+            cuda.sgemm(blas, false, false, bt.to_i32(), f.to_i32(), d.to_i32(), 1.0f32, ln2_y.ptr() + x_off, d.to_i32(), p0 + lo.w_up * 4u64, f.to_i32(), 0.0f32, ff_pre.ptr() + ff_off, f.to_i32())?
+            launch_gelu_fwd(ml, ff_pre.ptr() + ff_off, ff_act.ptr() + ff_off, btf)?
+            cuda.sgemm(blas, false, false, bt.to_i32(), d.to_i32(), f.to_i32(), 1.0f32, ff_act.ptr() + ff_off, f.to_i32(), p0 + lo.w_dn * 4u64, d.to_i32(), 0.0f32, x_in.ptr() + xn_off, d.to_i32())?
+            launch_add(ml, x_in.ptr() + xn_off, x_mid.ptr() + x_off, btd)?
+        }
+
+        launch_ln_fwd(ml, x_in.ptr() + l_cnt * btd * 4u64, p0 + lnf_off * 4u64, p0 + (lnf_off + d) * 4u64, lnf_y.ptr(), lnf_xh.ptr(), lnf_rs.ptr(), bt, d)?
+        cuda.sgemm(blas, false, true, bt.to_i32(), v.to_i32(), d.to_i32(), 1.0f32, lnf_y.ptr(), d.to_i32(), p0, d.to_i32(), 0.0f32, logits.ptr(), v.to_i32())?
+        launch_ce(ml, logits.ptr(), d_tgt.ptr(), dlogits.ptr(), losses.ptr(), bt, v)?
+
+        // Backward
+        cuda.sgemm(blas, false, false, bt.to_i32(), d.to_i32(), v.to_i32(), 1.0f32, dlogits.ptr(), v.to_i32(), p0, d.to_i32(), 0.0f32, dx2.ptr(), d.to_i32())?
+        cuda.sgemm(blas, true, false, v.to_i32(), d.to_i32(), bt.to_i32(), 1.0f32, dlogits.ptr(), v.to_i32(), lnf_y.ptr(), d.to_i32(), 1.0f32, g0, d.to_i32())?
+        dx.zero()?
+        launch_ln_bwd(ml, dx2.ptr(), lnf_xh.ptr(), lnf_rs.ptr(), p0 + lnf_off * 4u64, dx.ptr(), g0 + lnf_off * 4u64, g0 + (lnf_off + d) * 4u64, bt, d)?
+
+        let l_rem = l_cnt
+        while l_rem > 0u64 {
+            l_rem = l_rem - 1u64
+            let l = l_rem
+            let lo = layer_offsets(v, seq, d, f, l)
+            let x_off = l * btd * 4u64
+            let q_off = l * b3d * 4u64
+            let pr_off = l * att_p * 4u64
+            let ff_off = l * btf * 4u64
+            let rs_off = l * bt * 4u64
+
+            cuda.sgemm(blas, false, true, bt.to_i32(), f.to_i32(), d.to_i32(), 1.0f32, dx.ptr(), d.to_i32(), p0 + lo.w_dn * 4u64, d.to_i32(), 0.0f32, dff.ptr(), f.to_i32())?
+            cuda.sgemm(blas, true, false, f.to_i32(), d.to_i32(), bt.to_i32(), 1.0f32, ff_act.ptr() + ff_off, f.to_i32(), dx.ptr(), d.to_i32(), 1.0f32, g0 + lo.w_dn * 4u64, d.to_i32())?
+            launch_gelu_bwd(ml, ff_pre.ptr() + ff_off, dff.ptr(), dff_pre.ptr(), btf)?
+            cuda.sgemm(blas, false, true, bt.to_i32(), d.to_i32(), f.to_i32(), 1.0f32, dff_pre.ptr(), f.to_i32(), p0 + lo.w_up * 4u64, f.to_i32(), 0.0f32, dx2.ptr(), d.to_i32())?
+            cuda.sgemm(blas, true, false, d.to_i32(), f.to_i32(), bt.to_i32(), 1.0f32, ln2_y.ptr() + x_off, d.to_i32(), dff_pre.ptr(), f.to_i32(), 1.0f32, g0 + lo.w_up * 4u64, f.to_i32())?
+            launch_ln_bwd(ml, dx2.ptr(), ln2_xh.ptr() + x_off, ln2_rs.ptr() + rs_off, p0 + lo.ln2_g * 4u64, dx.ptr(), g0 + lo.ln2_g * 4u64, g0 + lo.ln2_b * 4u64, bt, d)?
+
+            cuda.sgemm(blas, false, true, bt.to_i32(), d.to_i32(), d.to_i32(), 1.0f32, dx.ptr(), d.to_i32(), p0 + lo.w_o * 4u64, d.to_i32(), 0.0f32, dtmp.ptr(), d.to_i32())?
+            cuda.sgemm(blas, true, false, d.to_i32(), d.to_i32(), bt.to_i32(), 1.0f32, att_out.ptr() + x_off, d.to_i32(), dx.ptr(), d.to_i32(), 1.0f32, g0 + lo.w_o * 4u64, d.to_i32())?
+            dqkv.zero()?
+            launch_attn_bwd(ml, qkv.ptr() + q_off, probs.ptr() + pr_off, dtmp.ptr(), dqkv.ptr(), batch, seq, d, h)?
+            cuda.sgemm(blas, false, true, bt.to_i32(), d.to_i32(), (3u64 * d).to_i32(), 1.0f32, dqkv.ptr(), (3u64 * d).to_i32(), p0 + lo.w_qkv * 4u64, (3u64 * d).to_i32(), 0.0f32, dx2.ptr(), d.to_i32())?
+            cuda.sgemm(blas, true, false, d.to_i32(), (3u64 * d).to_i32(), bt.to_i32(), 1.0f32, ln1_y.ptr() + x_off, d.to_i32(), dqkv.ptr(), (3u64 * d).to_i32(), 1.0f32, g0 + lo.w_qkv * 4u64, (3u64 * d).to_i32())?
+            launch_ln_bwd(ml, dx2.ptr(), ln1_xh.ptr() + x_off, ln1_rs.ptr() + rs_off, p0 + lo.ln1_g * 4u64, dx.ptr(), g0 + lo.ln1_g * 4u64, g0 + lo.ln1_b * 4u64, bt, d)?
+        }
+
+        launch_embed_bwd(ml, d_idx.ptr(), dx.ptr(), g0, g0 + wpe_off * 4u64, batch, seq, d)?
+
+        let b1p: f32 = 1.0f32
+        let b2p: f32 = 1.0f32
+        for _ in 0u64..step {
+            b1p = b1p * 0.9f32
+            b2p = b2p * 0.999f32
+        }
+        launch_adamw(ml, p0, g0, m0, v0, total_p, 1e-3f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, 1.0f32 - b1p, 1.0f32 - b2p)?
+
+        if step == 1u64 || step == 5u64 || step == 10u64 || step == steps {
+            ctx.sync()?
+            losses.copy_to(mut h_losses.items.slice_mut(0u64, bt))?
+            let lsum: f64 = 0.0f64
+            for i in 0u64..bt {
+                lsum = lsum + h_losses[i].to_f64()
+            }
+            std.sys.Stdio.write_out("blood_gpu_loss step=$step loss=${lsum / bt.to_f64()}\n")?
+        }
+    }
+
+    ctx.sync()?
+    let t1 = std.perf.now_ns()
+    let total_ms = ms_since(t0, t1)
+    let per_step = total_ms / steps.to_f64()
+    let tps = bt.to_f64() / (per_step / 1000.0f64)
+    let used_mib = (mem_before.total_bytes - mem_before.free_bytes).to_f64() / (1024.0f64 * 1024.0f64)
+    std.sys.Stdio.write_out("blood_gpu_gpt params=$total_p total_ms=$total_ms per_step_ms=$per_step tok_per_s=$tps\n")?
+    let _ = used_mib
+}
+
+priv fn bench_maxparams_gpu(ctx: cuda.GpuContext) needs { cuda.CudaFfi, std.sys.Stdio } fails { cuda.CudaError, std.sys.IoError } {
+    let base_mem = ctx.mem_info()?
+    let limit_mib = 1024.0f64
+    std.sys.Stdio.write_out("=== MAX PARAMS UNDER 1 GB VRAM (Blood + blood_cuda, f32 AdamW, batch=1, seq=32) ===\n")?
+    let ls: Vec<u64> = [12u64, 14u64, 16u64, 18u64, 19u64, 20u64]
+    let best_p: u64 = 0u64
+    let best_mib: f64 = 0.0f64
+    let best_l: u64 = 0u64
+    for i in 0u64..ls.len() {
+        let l = ls[i]
+        let n_p = param_count(DEFAULT_V, 32u64, 512u64, l, 2048u64)
+        let bp = cuda.GpuBuf.zeros(ctx, n_p)?
+        defer bp.free()
+        let bg = cuda.GpuBuf.zeros(ctx, n_p)?
+        defer bg.free()
+        let bm = cuda.GpuBuf.zeros(ctx, n_p)?
+        defer bm.free()
+        let bv = cuda.GpuBuf.zeros(ctx, n_p)?
+        defer bv.free()
+        let now_mem = ctx.mem_info()?
+        let delta_mib = (base_mem.free_bytes - now_mem.free_bytes).to_f64() / (1024.0f64 * 1024.0f64)
+        std.sys.Stdio.write_out("  d=512 h=8 l=$l params=$n_p vram_delta_mib=$delta_mib\n")?
+        if delta_mib <= limit_mib && n_p > best_p {
+            best_p = n_p
+            best_mib = delta_mib
+            best_l = l
+        }
+    }
+    std.sys.Stdio.write_out("BEST Blood+CUDA <= 1GB VRAM: params=$best_p (d=512 l=$best_l) delta_mib=$best_mib\n")?
+}
+
+pub fn main() fails { cuda.CudaError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        provide { cuda.CudaFfi } {
+            let ctx = cuda.GpuContext.open(0i32)?
+            defer ctx.close()
+            let mem = ctx.mem_info()?
+            let tot_mib = mem.total_bytes.to_f64() / (1024.0f64 * 1024.0f64)
+            let free_mib = mem.free_bytes.to_f64() / (1024.0f64 * 1024.0f64)
+            std.sys.Stdio.write_out("device=${ctx.name} sm_${ctx.major}${ctx.minor} sms=${ctx.sms} vram_free=${free_mib}MiB/${tot_mib}MiB\n")?
+            std.sys.Stdio.write_out("has_nvrtc=${cuda.has_nvrtc()} has_cublas=${cuda.has_cublas()}\n")?
+
+            test_ptx_saxpy(ctx)?
+
+            if cuda.has_nvrtc() && cuda.has_cublas() {
+                let ml = cuda.MlKernels.compile(ctx)?
+                defer ml.unload()
+                let blas = cuda.BlasHandle.create(ctx)?
+                defer blas.destroy()
+
+                std.sys.Stdio.write_out("=== GPU MATMUL SCALING (f32: tiled NVRTC vs cuBLAS) ===\n")?
+                bench_matmul(ctx, ml, blas, 128u64, 50u64)?
+                bench_matmul(ctx, ml, blas, 256u64, 20u64)?
+                bench_matmul(ctx, ml, blas, 512u64, 10u64)?
+                bench_matmul(ctx, ml, blas, 1024u64, 5u64)?
+                bench_matmul(ctx, ml, blas, 2048u64, 3u64)?
+
+                std.sys.Stdio.write_out("=== BLOOD + CUDA GPT TRAINING (1.32M params, batch=16, seq=64, 20 steps) ===\n")?
+                bench_gpu_gpt(ctx, ml, blas)?
+            } else {
+                std.sys.Stdio.write_out("Skipping NVRTC/cuBLAS benches (set BLOOD_NVRTC_PATH / BLOOD_CUBLAS_PATH).\n")?
+            }
+
+            bench_maxparams_gpu(ctx)?
+        }
+    }
+}
